@@ -126,6 +126,8 @@ $GOPATH/src/github.com/alice/toolbox/strutil
 
 ## 5. Go Modules 改变了什么
 
+### 5.1. 项目位置与依赖缓存
+
 Go Modules 让各模块声明自己的依赖要求，由 Go 根据 `go.mod` 和依赖关系选择版本，减少本地依赖状态不同造成的构建差异。
 
 | 内容 | 存放位置 |
@@ -172,3 +174,202 @@ import "github.com/alice/toolbox/strutil"
 ```sh
 go env GOROOT GOPATH GOMODCACHE
 ```
+
+### 5.2. `require` 与实际版本选择
+
+`go.mod` 中三个指令的作用：
+
+| 指令 | 作用 |
+|---|---|
+| `require` | 声明依赖哪个模块，以及最低版本要求 |
+| `replace` | 指定依赖实际改用哪里的源码 |
+| `exclude` | 禁止使用某个模块的指定版本 |
+
+以下模块路径和版本均为示意。先讨论没有 `replace`、`exclude` 的普通单模块项目。
+
+```go
+require github.com/alice/toolbox v1.0.0
+```
+
+这行声明依赖 `toolbox`，最低版本要求为 `v1.0.0`。
+
+- 如果依赖关系中没有其他地方要求更高版本，实际选择 `v1.0.0`。
+- 即使仓库已经发布 `v1.9.0`，也不会因为它更新就自动选择它。
+- 如果其他依赖要求更高版本，则需要综合这些要求进行选择。
+
+例如，商城直接使用 `toolbox` 和支付库 `payment`，商城的 `go.mod` 写着：
+
+```go
+require (
+    github.com/alice/toolbox v1.0.0
+    github.com/alice/payment v1.0.0
+)
+```
+
+而 `payment v1.0.0` 的 `go.mod` 写着：
+
+```go
+require github.com/alice/toolbox v1.2.0
+```
+
+完整的要求是：
+
+```text
+商城
+├── 要求 toolbox v1.0.0
+└── 要求 payment v1.0.0
+             └── 要求 toolbox v1.2.0
+```
+
+Go 最终选择 `toolbox v1.2.0`，因为它同时满足商城和支付库的最低版本要求。
+
+**同一次构建中，同一个模块路径只选择一个版本。商城和支付库都会使用 `toolbox v1.2.0`，不会各用一个版本。**
+
+这套规则叫最小版本选择（MVS）：对同一个模块路径，选择满足依赖关系中全部要求所需的最低版本。没有替换、排除规则时，可以理解为选择所有要求中的最高版本。
+
+| 依赖关系中对 toolbox 的要求 | 最终选择 |
+|---|---|
+| 只有 `v1.0.0` | `v1.0.0` |
+| `v1.0.0`、`v1.2.0` | `v1.2.0` |
+| `v1.0.0`、`v1.1.0`、`v1.2.0` | `v1.2.0` |
+
+**比较的是依赖关系中的版本要求，不是仓库中所有已发布版本，也不是本机缓存里有哪些版本。**
+
+在上面的例子中，如果商城直接导入了 `toolbox` 和 `payment` 的包，执行 `go mod tidy` 整理后，商城中对应的依赖要求会更新为：
+
+```go
+require (
+    github.com/alice/toolbox v1.2.0
+    github.com/alice/payment v1.0.0
+)
+```
+
+这行仍然表示最低要求。如果后来加入一个要求 `toolbox v1.3.0` 的依赖，实际选择仍可能升到 `v1.3.0`。
+
+选中 `v1.2.0` 后，默认使用 `$GOPATH/pkg/mod/github.com/alice/toolbox@v1.2.0/` 中的源码；缺少时下载。缓存中同时存在其他版本，不会改变选择结果。
+
+在项目目录中查看实际选中的模块版本：
+
+```sh
+go list -m all
+```
+
+Go 根据版本号满足要求，不会判断新版是否破坏了旧代码。升级后是否兼容，仍需要通过编译和测试验证。
+
+### 5.3. v2 及更高大版本怎样选择
+
+规范使用 Go Modules 时，从 v2 开始，模块路径需要带大版本后缀：
+
+| 版本 | 模块路径 |
+|---|---|
+| `v1.0.0`、`v1.2.0` | `github.com/alice/toolbox` |
+| `v2.0.0`、`v2.3.0` | `github.com/alice/toolbox/v2` |
+| `v3.0.0` | `github.com/alice/toolbox/v3` |
+
+因此，v1 与规范的 v2 使用不同的模块路径，可以在同一次构建中并存：
+
+```go
+require (
+    github.com/alice/toolbox v1.2.0
+    github.com/alice/toolbox/v2 v2.3.0
+)
+```
+
+例如，商城使用 v1，支付库使用 v2：
+
+```text
+商城
+├── 要求 toolbox v1.0.0
+└── 依赖 payment
+        └── 要求 toolbox/v2 v2.0.0
+```
+
+最终同时保留 `toolbox v1.0.0` 和 `toolbox/v2 v2.0.0`。如果另一个依赖要求 `toolbox/v2 v2.3.0`，则只把 `/v2` 这一路选择到 `v2.3.0`，不会替换商城使用的 v1。
+
+商城自己升级到 v2 时，需要声明对 `/v2` 模块的依赖，并修改导入路径：
+
+```go
+// 使用 v1。
+import "github.com/alice/toolbox/strutil"
+
+// 使用 v2。
+import "github.com/alice/toolbox/v2/strutil"
+```
+
+以上是两种独立写法。大版本可能包含不兼容的 API 变化，因此还需要相应调整调用代码。
+
+旧仓库有一个兼容例外：
+
+```go
+require github.com/alice/toolbox v2.0.0+incompatible
+```
+
+这种版本对应尚无 `go.mod`、仍沿用原模块路径的旧仓库版本。它与 v1 属于同一个模块路径，会参与同一轮版本选择，可能选到 v2 并导致旧代码不兼容。它与带 `/v2` 的规范模块不同。
+
+### 5.4. `replace`：改用指定源码
+
+常见用途是本地联调：修改依赖后，让项目直接使用本地代码，不必先发布版本。
+
+```text
+projects/
+├── shop/
+│   ├── go.mod
+│   └── main.go
+└── toolbox/
+    ├── go.mod
+    └── strutil/
+        └── strutil.go
+```
+
+在 `shop/go.mod` 中写：
+
+```go
+require github.com/alice/toolbox v1.0.0
+
+replace github.com/alice/toolbox => ../toolbox
+```
+
+- `require` 声明依赖，`replace` 指定实际使用旁边 `toolbox` 目录中的源码。
+- `../toolbox` 相对于 `shop/go.mod` 所在目录。
+- 本地替换目录需要有自己的 `go.mod`，模块声明应与被替换的模块匹配；右侧不写版本号。
+- 代码仍导入 `github.com/alice/toolbox/strutil`，不用改成本地文件路径。
+
+也可以替换为另一个发布版本：
+
+```go
+replace github.com/alice/toolbox v1.0.0 => github.com/alice/toolbox v1.0.1
+```
+
+左侧带版本号，只有选中 `v1.0.0` 时才进行替换；如果实际选中了 `v1.2.0`，这条规则不生效。
+
+```go
+replace github.com/alice/toolbox => github.com/alice/toolbox v1.0.1
+```
+
+左侧不带版本号，表示该模块无论选中哪个版本，都改用右侧的源码。
+
+**单独写 `replace` 不会添加依赖。当前模块或其他依赖还需要通过 `require` 引入它。**
+
+### 5.5. `exclude`：排除指定版本
+
+发现某个依赖版本有问题时，可以明确排除它：
+
+```go
+exclude github.com/alice/toolbox v1.1.0
+```
+
+这条规则只排除 `v1.1.0`，不会移除整个 `toolbox` 依赖，也不会排除所有更高版本。
+
+例如：
+
+```go
+require github.com/alice/toolbox v1.2.0
+
+exclude github.com/alice/toolbox v1.1.0
+```
+
+这里分别表达：最低要求为 `v1.2.0`，禁止使用 `v1.1.0`。
+
+`exclude` 本身不指定替代版本。调整依赖时，需要选择其他允许的版本；替代版本是否兼容业务代码，仍需要验证。
+
+**`replace`、`exclude` 以当前构建的主模块配置为准，不会随依赖自动传递。** 例如构建商城时，商城是主模块；支付库 `go.mod` 中的 `require` 会参与版本选择，但其中的 `replace`、`exclude` 不会自动对商城生效。
