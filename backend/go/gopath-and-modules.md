@@ -126,6 +126,8 @@ $GOPATH/src/github.com/alice/toolbox/strutil
 
 ## 5. Go Modules 改变了什么
 
+Go 使用 package 组织代码、划分可见性；module 划定一组 package 的范围，管理它们所依赖的其他模块及版本要求。这组 package 自己的发布版本，在使用 Git 时通常通过标签记录，不写在 `go.mod` 中。
+
 ### 5.1. 项目位置与依赖缓存
 
 Go Modules 让各模块声明自己的依赖要求，由 Go 根据 `go.mod` 和依赖关系选择版本，减少本地依赖状态不同造成的构建差异。
