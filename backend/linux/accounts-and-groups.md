@@ -456,3 +456,749 @@ sudo find / -user alice   # 删除前检查家目录以外的文件
 | `sudo userdel -r alice` | 同时删除家目录和个人邮箱 |
 
 `-r` 不会清理 `/srv/projecta` 等目录下的个人文件。假设原 UID 为 1000，删除后仍可用 `sudo find / -uid 1000` 查找。以后复用这个 UID 的账号会取得遗留文件的拥有者身份。
+
+## 6. 访问控制列表（ACL）
+
+### 为什么需要 ACL
+
+传统 Linux 权限模型只有三种身份。
+
+| 身份 | 含义 |
+| --- | --- |
+| owner | 文件拥有者 |
+| group | 文件所属群组 |
+| others | 其他人 |
+
+假设目录 `/srv/projecta` 的权限为 `770`。
+
+- 拥有者和所属群组都有 `rwx` 权限。
+- `myuser1` 不属于该群组，需要单独给他 `r-x` 权限。
+- 其他人没有任何权限。
+
+传统权限模型无法单独给 `myuser1` 分配权限。**ACL（Access Control List，访问控制列表）允许针对指定用户、指定群组，单独设置文件或目录的权限。**
+
+常见的 ext4、XFS 文件系统通常默认支持 ACL。
+
+### ACL 的基本操作
+
+```text
+getfacl 文件或目录
+setfacl [选项] 权限规则 文件或目录
+```
+
+`getfacl` 查看 ACL，`setfacl` 设置 ACL。
+
+| setfacl 参数 | 作用 |
+| --- | --- |
+| `-m` | 新增或修改 ACL 规则 |
+| `-x` | 删除指定 ACL 规则 |
+| `-n` | 禁止自动重新计算 `mask` |
+| `-b` | 删除所有扩展 ACL，保留基础权限 |
+| `-k` | 删除默认 ACL |
+| `-R` | 递归设置已有文件和子目录 |
+| `-d` | 设置默认 ACL，仅适用于目录 |
+
+`-m` 后写 `[d:]类型:名称:权限`，`-x` 删除指定用户或群组的规则时写 `[d:]类型:名称`。`d:` 表示默认 ACL。`-b` 和 `-k` 后直接接路径。
+
+| 权限规则 | 示例 | 含义 |
+| --- | --- | --- |
+| `u::权限` | `u::rwx` | 文件拥有者的权限 |
+| `u:用户名:权限` | `u:vbird1:rx` | 指定用户 vbird1 的权限 |
+| `g::权限` | `g::rw` | 文件所属群组的权限 |
+| `g:群组名:权限` | `g:mygroup1:rx` | 指定群组 mygroup1 的权限 |
+| `o::权限` | `o::r` | 其他人的权限 |
+| `m::权限` | `m::rx` | 有效权限上限 |
+| `d:u:用户名:权限` | `d:u:vbird1:rx` | 指定用户的默认继承权限 |
+| `d:g:群组名:权限` | `d:g:mygroup1:rx` | 指定群组的默认继承权限 |
+
+用户或群组名称留空，表示文件原本的拥有者或所属群组。
+
+```bash
+setfacl -m u:vbird1:rx acl_test1    # 给指定用户设置权限
+setfacl -m g:mygroup1:rx acl_test1  # 给指定群组设置权限
+setfacl -m u::rwx acl_test1         # 修改文件拥有者的权限
+getfacl acl_test1                   # 查看 ACL
+```
+
+```text
+# file: acl_test1
+# owner: root
+# group: root
+user::rwx
+user:vbird1:r-x
+group::r--
+group:mygroup1:r-x
+mask::r-x
+other::r--
+```
+
+### mask（有效权限上限）
+
+#### mask 的作用范围
+
+**文件所属群组也受 `mask` 限制。** 只有文件拥有者和其他人的权限不受限制，也不参与 `mask` 的计算。
+
+| ACL 条目 | 是否受 mask 限制 |
+| --- | --- |
+| 文件拥有者 `user::` | 否 |
+| 指定用户 `user:vbird1:` | 是 |
+| 文件所属群组 `group::` | 是 |
+| 指定群组 `group:mygroup1:` | 是 |
+| 其他人 `other::` | 否 |
+
+#### 没有指定 mask 时，默认值怎么算？
+
+执行 `setfacl -m` 时，如果没有指定 `mask`，默认将文件所属群组、所有指定用户和指定群组的**设置权限取并集（按位或）**，得到新的 `mask`。
+
+上面 `acl_test1` 的 `mask::r-x` 就是这样算出来的。
+
+```text
+group::r--           100
+user:vbird1:r-x      101
+group:mygroup1:r-x   101
+------------------------ 按位或
+mask::r-x            101
+```
+
+三个条目中只要有一个设置了 `x`，`mask` 就包含 `x`。文件拥有者虽然有 `w`，但这三个条目都没有 `w`，所以 `mask` 也没有 `w`。
+
+#### 每个条目的有效权限怎么算？
+
+对受限制的条目，取该条目的设置权限与 `mask` 的**交集（按位与）**。`mask` 只能限制权限，不能给条目增加权限。
+
+```text
+实际有效权限 = 设置的权限 ∩ mask
+```
+
+| 设置权限 | mask | 实际有效权限 |
+| --- | --- | --- |
+| `rwx` | `rwx` | `rwx` |
+| `rwx` | `r-x` | `r-x` |
+| `r-x` | `r--` | `r--` |
+| `rw-` | `r-x` | `r--` |
+| `rwx` | `---` | `---` |
+
+把 `acl_test1` 的 `mask` 手动收紧为 `r--`。
+
+```bash
+setfacl -m m:r acl_test1
+getfacl acl_test1
+```
+
+```text
+user::rwx
+user:vbird1:r-x       #effective:r--
+group::r--
+group:mygroup1:r-x    #effective:r--
+mask::r--
+other::r--
+```
+
+`vbird1` 和 `mygroup1` 的设置权限仍是 `r-x`，实际生效的权限只有 `r--`。`getfacl` 用 `#effective` 标出受限后的有效权限。
+
+#### 手动设置的 mask 会一直保留吗？
+
+即使上次手动设置过 `mask`，下次执行 `setfacl -m` 时默认仍会重新计算。假设要给文件所属群组增加写权限，下面三种做法都从上面的 `mask::r--` 开始。
+
+| 命令 | 修改后的 mask | 文件所属群组的有效权限 | vbird1 和 mygroup1 的有效权限 |
+| --- | --- | --- | --- |
+| `setfacl -m g::rw acl_test1` | `rwx` | `rw-` | `r-x` |
+| `setfacl -n -m g::rw acl_test1` | `r--` | `r--` | `r--` |
+| `setfacl -m g::rw,m::rw acl_test1` | `rw-` | `rw-` | `r--` |
+
+- **自动计算**时，`rw- ∪ r-x ∪ r-x = rwx`。虽然只改了文件所属群组，`vbird1` 和 `mygroup1` 原先被限制的执行权限也恢复了。
+- **加 `-n`** 保留已有的 `mask::r--`，文件所属群组新设置的写权限也无法生效。
+- **显式指定 `m::rw`** 允许文件所属群组写入，同时继续限制 `vbird1` 和 `mygroup1` 的执行权限。
+
+#### ls -l 显示的权限
+
+以调整 `mask` 之前的 `acl_test1` 为例。
+
+```bash
+$ ls -l acl_test1
+-rwxr-xr--+ 1 root root 0 Jul 21 17:33 acl_test1
+```
+
+```text
+-  rwx  r-x  r--  +
+   │    │    │    └── 扩展访问控制信息
+   │    │    └─────── others
+   │    └──────────── mask
+   └───────────────── owner
+```
+
+权限末尾的 `+` 表示存在扩展访问控制信息。**存在 ACL mask 时，中间三位显示的是 mask。** 这里 `mask::r-x`，文件所属群组的权限只有 `group::r--`。完整权限用 `getfacl` 查看。
+
+此时执行 `chmod g-x acl_test1` 会把 `mask` 从 `r-x` 改为 `r--`，`vbird1` 和 `mygroup1` 都会失去执行权限。没有 `mask` 时，`ls -l` 的中间三位和 `chmod g` 修改的权限才直接对应 `group::`。
+
+### 默认 ACL 与权限继承
+
+#### 普通 ACL 不会自动继承
+
+```bash
+setfacl -m u:myuser1:rx /srv/projecta
+```
+
+这条规则只作用于 `/srv/projecta` 目录本身。
+
+- `r` 允许查看目录中的文件名。
+- `x` 允许进入目录。
+- 没有 `w`，无法在该目录下创建、删除或重命名文件。
+
+能否读取、修改已有文件的内容，还要看文件自身的权限。新建的文件和子目录不会自动继承这条 ACL。
+
+#### 使用默认 ACL 实现继承
+
+```bash
+setfacl -m d:u:myuser1:rx /srv/projecta
+getfacl /srv/projecta
+```
+
+```text
+user::rwx
+user:myuser1:r-x
+group::rwx
+mask::rwx
+other::---
+default:user::rwx
+default:user:myuser1:r-x
+default:group::rwx
+default:mask::rwx
+default:other::---
+```
+
+| 类型 | 作用 |
+| --- | --- |
+| 普通 ACL | 控制当前目录自身的访问权限 |
+| 默认 ACL（`default:`） | 控制未来新建文件和子目录的继承权限 |
+
+新建子目录还会继承默认 ACL，因此可以继续向下传递。新建普通文件通常不会获得执行权限，因为最终权限还受到创建文件时请求的权限模式限制。
+
+#### -R 与 default 的区别
+
+| 操作 | 当前目录 | 已有子文件和子目录 | 未来新建文件和子目录 |
+| --- | --- | --- | --- |
+| 普通 ACL | 生效 | 不影响 | 不影响 |
+| `-R` 递归设置普通 ACL | 生效 | 生效 | 不影响 |
+| 默认 ACL | 不改变自身访问权限 | 不影响 | 生效 |
+
+### 删除权限与禁止访问
+
+#### 删除指定 ACL 规则
+
+```bash
+setfacl -x u:myuser1 /srv/projecta    # 删除指定用户的普通 ACL
+setfacl -x d:u:myuser1 /srv/projecta  # 删除指定用户的默认 ACL
+setfacl -x g:mygroup1 /srv/projecta   # 删除指定群组的 ACL
+```
+
+删除规则时不填写权限字段。
+
+#### 删除全部扩展 ACL 或默认 ACL
+
+```bash
+setfacl -b /srv/projecta  # 删除全部扩展 ACL
+setfacl -k /srv/projecta  # 仅删除默认 ACL
+```
+
+#### 禁止指定用户访问
+
+假设 `pro3` 属于 `projecta` 群组，该群组拥有 `rwx` 权限。
+
+| 操作 | 结果 |
+| --- | --- |
+| `setfacl -x u:pro3 /srv/projecta` | 删除专属规则，仍然可以通过群组获得权限 |
+| `setfacl -m u:pro3:--- /srv/projecta` | 明确指定该用户无权限，无法再通过群组获得权限 |
+
+### ACL 权限判断顺序
+
+```text
+是否为文件拥有者？
+    是 → 使用 owner 权限
+    否 ↓
+
+是否存在该用户专属的 ACL？
+    是 → 使用指定用户权限，受 mask 限制
+    否 ↓
+
+是否匹配文件所属群组或指定群组？
+    是 → 检查匹配的群组权限，受 mask 限制
+    否 ↓
+
+使用 others 权限
+```
+
+**匹配到对应身份后，即使权限不足，也不会继续向下寻找其他身份来补充权限。**
+
+```text
+user::rwx
+user:pro3:---
+group::rwx
+mask::rwx
+other::r-x
+```
+
+`pro3` 已经匹配到专属用户规则 `user:pro3:---`，即使属于文件所属群组，也无法获得任何权限。
+
+## 7. 使用者身份切换
+
+Linux 日常操作通常使用普通用户，需要管理员权限时再切换身份。
+
+主要有两种方式：
+
+| 命令 | 作用 | 默认需要的密码 |
+| --- | --- | --- |
+| `su` | 切换到其他用户身份 | 目标用户的密码 |
+| `sudo` | 以其他用户的身份执行指定命令 | 当前用户自己的密码 |
+
+两者未指定目标用户时，默认都是 root。
+
+### 一、su（切换用户身份）
+
+#### 1. 基本语法
+
+```bash
+su [选项] [用户名]
+su [选项] -c "命令" [用户名]
+```
+
+| 参数 | 作用 |
+| --- | --- |
+| `-` | 使用 Login Shell，加载目标用户的登录环境 |
+| `-l` | 与 `-` 作用相同 |
+| `-m`、`-p` | 保留当前环境变量 |
+| `-c` | 执行指定命令，完成后自动退出 |
+
+```bash
+su                  # 切换为 root
+su -                # 切换为 root 并加载登录环境
+su - vbird1         # 切换为 vbird1 并加载登录环境
+su -l vbird1        # 同上
+su -m vbird1        # 切换身份，保留当前环境变量
+exit                # 退出当前 Shell
+```
+
+普通用户切换身份通常需要输入目标用户的密码，root 切换到其他用户通常不需要密码。
+
+#### 2. su 与 su - 的区别
+
+**用户身份和 Shell 环境是两个独立的概念。**
+
+假设当前用户是 `dmtsai`，所在目录为 `/home/dmtsai`。
+
+执行：
+
+```bash
+su
+```
+
+可能得到：
+
+```text
+UID=0
+USER=dmtsai
+PWD=/home/dmtsai
+LOGNAME=dmtsai
+```
+
+虽然 UID 已经变成 0，拥有 root 权限，但仍保留了部分原用户的环境变量。
+
+执行：
+
+```bash
+su -
+```
+
+```text
+UID=0
+USER=root
+PWD=/root
+HOME=/root
+LOGNAME=root
+```
+
+| 对比项 | `su` | `su -` |
+| --- | --- | --- |
+| 用户身份 | root | root |
+| Shell 类型 | Non-login Shell | Login Shell |
+| 当前工作目录 | 保持原目录 | 切换到目标用户家目录 |
+| 环境变量 | 保留部分原有环境 | 重新初始化目标用户环境 |
+| 登录配置文件 | 不按登录流程读取 | 按登录流程读取 |
+
+具体保留哪些环境变量受系统配置影响。
+
+完整切换用户环境时使用 `su -`。
+
+#### 3. 只执行一次命令
+
+```bash
+su - -c "head -n 3 /etc/shadow"
+```
+
+执行过程：
+
+```text
+dmtsai 的 Shell
+    ↓
+输入 root 密码
+    ↓
+以 root 身份执行指定命令
+    ↓
+命令执行结束
+    ↓
+返回 dmtsai 的 Shell
+```
+
+无需手动执行 `exit`。
+
+#### 4. 多次切换身份
+
+```bash
+su - vbird1
+su -
+```
+
+实际形成了多层 Shell。
+
+```text
+dmtsai Shell
+    └── vbird1 Shell
+            └── root Shell
+```
+
+每次执行 `exit` 只退出当前这一层。
+
+```text
+root → exit → vbird1 → exit → dmtsai
+```
+
+#### 5. 无法切换到某些系统账号
+
+```bash
+su - sshd
+```
+
+```text
+This account is currently not available.
+```
+
+原因是该账号的登录 Shell 设置为：
+
+```text
+/sbin/nologin
+```
+
+它拒绝交互式登录，但系统仍然可以使用该账号的身份运行程序。
+
+---
+
+### 二、sudo（以其他用户身份执行命令）
+
+#### 1. 基本语法
+
+```bash
+sudo [-b] [-u 用户名] 命令 [参数]
+```
+
+| 参数 | 作用 |
+| --- | --- |
+| `-u` | 指定执行命令的用户，默认 root |
+| `-b` | 在后台执行命令 |
+| `-l` | 查看当前用户被允许执行的命令 |
+| `-i` | 启动目标用户的 Login Shell |
+| `-k` | 使当前 sudo 认证缓存失效 |
+
+```bash
+sudo id                # 以 root 身份执行
+sudo -u vbird1 id      # 以 vbird1 身份执行
+sudo -l                # 查看自己的 sudo 权限
+```
+
+#### 2. 以系统账号身份执行命令
+
+```bash
+sudo -u sshd touch /tmp/mysshd
+ls -l /tmp/mysshd
+```
+
+```text
+-rw-r--r-- 1 sshd sshd 0 Jul 21 23:37 /tmp/mysshd
+```
+
+虽然 `sshd` 的登录 Shell 是 `/sbin/nologin`，仍然可以通过 `sudo` 直接以它的身份执行 `touch`。
+
+新文件的拥有者也是 `sshd`。
+
+#### 3. 执行多条命令
+
+```bash
+sudo -u vbird1 sh -c '
+    mkdir -p /home/vbird1/www
+    cd /home/vbird1/www &&
+    echo "This is index.html file" > index.html
+'
+```
+
+`sh -c` 启动一个 Shell，执行后面的命令字符串。
+
+```text
+sudo
+    └── 以 vbird1 身份启动 sh
+            ├── mkdir
+            ├── cd
+            └── echo 及输出重定向
+```
+
+整段命令都由 `vbird1` 身份执行，包括重定向操作。
+
+#### 4. sudo 的执行流程
+
+```text
+用户执行 sudo
+    ↓
+根据 sudoers 规则检查授权
+    ↓
+按配置验证当前用户身份
+    ↓
+以目标用户身份执行命令
+    ↓
+命令结束，返回原 Shell
+```
+
+能否使用 `sudo` 取决于授权配置。知道自己的密码并不代表拥有 sudo 权限。
+
+---
+
+### 三、/etc/sudoers 权限配置
+
+#### 1. visudo
+
+`/etc/sudoers` 用于配置哪些用户可以通过 sudo，以什么身份执行哪些命令。
+
+```bash
+sudo visudo
+```
+
+`visudo` 在保存时会检查配置语法，避免语法错误导致 sudo 无法正常使用。
+
+#### 2. 基本语法
+
+```text
+用户或群组  主机=(目标用户)  允许执行的命令
+```
+
+例如：
+
+```text
+vbird1 ALL=(ALL) ALL
+```
+
+| 字段 | 示例 | 含义 |
+| --- | --- | --- |
+| 用户或群组 | `vbird1` | 谁可以执行 sudo |
+| 主机 | `ALL` | 规则适用于哪些执行命令的主机 |
+| 目标用户 | `(ALL)` | 可以使用哪些用户的身份 |
+| 命令 | `ALL` | 可以执行哪些命令 |
+
+`ALL` 表示该字段不做限制。
+
+这条配置允许 `vbird1` 以任意用户身份执行任意命令。
+
+注意，主机字段指运行 sudo 的主机，不是 SSH 客户端的来源地址。
+
+#### 3. 通过群组授权
+
+在群组名前加 `%`，表示对整个群组授权。
+
+```text
+%wheel ALL=(ALL) ALL
+```
+
+将用户加入 `wheel` 群组：
+
+```bash
+sudo usermod -aG wheel pro1
+```
+
+重新登录后，`pro1` 即可获得该群组对应的 sudo 权限。
+
+```text
+/etc/sudoers
+    └── %wheel ALL=(ALL) ALL
+            ├── pro1
+            ├── pro2
+            └── pro3
+```
+
+后续只需要管理群组成员，无需为每个用户单独配置 sudoers。
+
+`wheel` 群组具有管理员权限的原因，是 sudoers 中存在对应的授权规则。
+
+#### 4. 免密码执行
+
+```text
+%wheel ALL=(ALL) NOPASSWD: ALL
+```
+
+| 关键字 | 含义 |
+| --- | --- |
+| `PASSWD:` | 执行时需要认证 |
+| `NOPASSWD:` | 执行时免除密码认证 |
+
+`NOPASSWD` 免除的是认证要求，命令仍然受到 sudoers 授权范围限制。
+
+---
+
+### 四、限制 sudo 可以执行的命令
+
+#### 1. 限制命令
+
+```text
+myuser1 ALL=(root) /usr/bin/passwd
+```
+
+表示允许 `myuser1` 以 root 身份执行 `passwd`。
+
+sudoers 中指定具体命令时，需要使用绝对路径。
+
+#### 2. 限制命令参数
+
+**只限制命令名称，默认仍然允许使用任意参数。**
+
+例如上面的配置：
+
+```bash
+sudo passwd myuser3
+```
+
+可以修改 `myuser3` 的密码。
+
+但执行：
+
+```bash
+sudo passwd
+```
+
+由于命令以 root 身份运行，未指定用户名时操作的是 root 自己的密码。
+
+如果只允许修改 `myuser3` 的密码，可以明确限定参数：
+
+```text
+myuser1 ALL=(root) /usr/bin/passwd myuser3
+```
+
+| 配置中的命令字段 | 含义 |
+| --- | --- |
+| `/usr/bin/passwd` | 允许任意参数，包括无参数 |
+| `/usr/bin/passwd myuser3` | 仅允许指定参数 |
+| `/usr/bin/passwd ""` | 仅允许无参数执行 |
+| `!/usr/bin/passwd` | 排除该命令 |
+
+`!` 表示排除。涉及敏感命令时，应明确列出允许的参数，避免依赖宽泛的通配符和排除规则。
+
+---
+
+### 五、通过别名管理 sudoers
+
+多个用户拥有相同权限时，可以使用别名集中管理。
+
+#### 1. 别名类型
+
+| 类型 | 作用 |
+| --- | --- |
+| `User_Alias` | 用户别名 |
+| `Cmnd_Alias` | 命令别名 |
+| `Host_Alias` | 主机别名 |
+| `Runas_Alias` | 目标身份别名 |
+
+#### 2. 基本语法
+
+```text
+别名类型 别名名称 = 成员1, 成员2, 成员3
+```
+
+别名名称使用大写字母开头，可以包含大写字母、数字和下划线。
+
+#### 3. 示例
+
+```text
+User_Alias ADMPW = pro1, pro2, pro3, myuser1, myuser2
+Cmnd_Alias ADMPWCOM = /usr/bin/passwd myuser3
+
+ADMPW ALL=(root) ADMPWCOM
+```
+
+相当于为这五个用户分别配置相同的命令权限。
+
+```text
+ADMPW（用户集合）
+    ↓
+以 root 身份
+    ↓
+执行 ADMPWCOM（命令集合）
+```
+
+别名只在 sudoers 配置中生效，不会创建真实的 Linux 用户或群组。
+
+---
+
+### 六、sudo 的认证缓存
+
+第一次执行 sudo 时，通常需要输入自己的密码。短时间内再次执行，可能无需重复输入。
+
+原因是 sudo 会缓存认证成功的时间记录。
+
+```bash
+sudo -k    # 使认证缓存失效
+sudo -v    # 验证身份并刷新认证缓存
+```
+
+缓存有效期由 `timestamp_timeout` 控制。
+
+```text
+Defaults timestamp_timeout=5
+```
+
+表示缓存有效期为 5 分钟。不同系统的默认值可能不同。
+
+**缓存的是认证状态，sudo 每次执行命令仍然需要检查授权规则。**
+
+---
+
+### 七、sudo 搭配 su
+
+需要连续执行多个管理命令时，可以进入 root Shell。
+
+```bash
+sudo su -
+```
+
+执行过程：
+
+```text
+普通用户
+    ↓
+sudo 验证当前用户的权限及密码
+    ↓
+以 root 身份执行 su -
+    ↓
+root 切换身份无需再次输入密码
+    ↓
+进入 root Login Shell
+```
+
+也可以直接使用：
+
+```bash
+sudo -i
+```
+
+退出时执行：
+
+```bash
+exit
+```
+
+允许用户启动 root Shell，实际上就赋予了该用户完整的 root 操作能力。
+
+---
