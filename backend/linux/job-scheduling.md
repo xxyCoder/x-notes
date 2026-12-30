@@ -180,3 +180,150 @@ crontab -u zhangsan -e  # root 编辑 zhangsan 的任务
 - `SHELL` 指定解释命令的 Shell，`PATH` 指定命令搜索路径。任务环境可能与登录终端不同，命令和文件尽量使用绝对路径。
 - 系统具备邮件投递能力时，未重定向的标准输出和标准错误会按 `MAILTO` 设置投递。磁盘用量示例中的 `>> /home/zhangsan/disk.log 2>&1` 将两者都追加到日志。
 - 在 CentOS 7 上可查 `/var/log/cron` 确认任务是否触发，再查任务自身的日志确认执行结果。
+
+## 周期性任务的补执行（anacron）
+
+`anacron` 通过记录任务上一次执行的日期，判断任务是否达到执行周期，适用于无法保证全天开机的系统。
+
+- 最小调度周期为天。
+- 即使错过多个周期，也只补执行一次。
+- 只管理 `/etc/anacrontab` 中定义的任务。
+- 每次被调用时启动，处理完毕后退出。
+
+### 相关文件
+
+以 CentOS 7 为例。
+
+| 路径 | 类型 | 作用 |
+|---|---|---|
+| `/etc/cron.hourly/0anacron` | Shell 脚本 | 判断是否需要启动 `anacron` |
+| `/usr/sbin/anacron` | 可执行程序 | 判断各项任务是否到期并执行 |
+| `/etc/anacrontab` | 配置文件 | 定义周期性任务 |
+| `/var/spool/anacron/` | 目录 | 存放各项任务的上一次执行日期 |
+
+### anacron 如何启动
+
+`crond` 每小时第 1 分钟触发 `/etc/cron.hourly/` 目录下的脚本，其中包含 `0anacron`。
+
+`0anacron` 的核心逻辑如下，省略电源状态检查。
+
+```bash
+# 读取每日任务上一次执行的日期
+if test -r /var/spool/anacron/cron.daily; then
+    day=$(cat /var/spool/anacron/cron.daily)
+fi
+
+# 如果每日任务今天已经执行过，直接退出
+if [ "$(date +%Y%m%d)" = "$day" ]; then
+    exit 0
+fi
+
+# 启动 anacron，串行执行到期任务
+/usr/sbin/anacron -s
+```
+
+### 任务配置
+
+`anacron` 启动后读取 `/etc/anacrontab`。
+
+```bash
+RANDOM_DELAY=45
+START_HOURS_RANGE=3-22
+
+1        5    cron.daily    nice run-parts /etc/cron.daily
+7        25   cron.weekly   nice run-parts /etc/cron.weekly
+@monthly 45   cron.monthly  nice run-parts /etc/cron.monthly
+```
+
+每行任务由四个字段组成。
+
+```text
+执行周期  延迟时间  任务名称  执行命令
+```
+
+| 字段 | 含义 |
+|---|---|
+| 执行周期 | 单位为天，`1` 表示每天，`7` 表示每 7 天，`@monthly` 表示每月 |
+| 延迟时间 | 单位为分钟 |
+| 任务名称 | 任务的唯一标识，用于关联时间记录文件和日志 |
+| 执行命令 | `nice` 降低 CPU 调度优先级，`run-parts` 执行指定目录下符合条件的脚本 |
+
+#### 时间控制
+
+- `RANDOM_DELAY=45` 额外增加 0～45 分钟的随机延迟，避免任务集中启动。
+- `START_HOURS_RANGE=3-22` 限制任务的计划启动时间在 03:00 至 22:00 之前。
+
+```text
+计划启动时间 = anacron 启动时间 + 基础延迟 + 随机延迟
+```
+
+计划启动时间超出允许范围，则跳过本次调度，等待后续检查。
+
+### 如何判断任务是否到期
+
+`anacron` 使用独立的时间记录文件保存各项任务上一次执行的日期。
+
+```text
+/var/spool/anacron/
+├── cron.daily
+├── cron.weekly
+└── cron.monthly
+```
+
+文件名对应 `/etc/anacrontab` 中定义的任务名称，文件内容为 `YYYYMMDD` 格式的日期。
+
+对于按天设置的任务，判断条件为：
+
+```text
+当前日期 - 上次执行日期 >= 执行周期
+```
+
+- 日期记录只精确到天，每天执行一次不要求间隔满 24 小时。
+- 命令结束后更新时间记录，执行失败也可能更新。
+- 同一项任务下的多个脚本共用一份时间记录。
+
+### 完整执行流程
+
+```text
+每小时触发 /etc/cron.hourly/0anacron
+    │
+    │ 读取 /var/spool/anacron/cron.daily
+    │ 判断每日任务今天是否执行过
+    │
+    ├── 已执行 → 脚本退出
+    │
+    └── 未执行
+          ↓
+       anacron -s
+          ↓
+       读取 /etc/anacrontab
+          ↓
+       分别读取各任务的时间记录文件
+          ↓
+       判断各任务是否达到执行周期
+          ↓
+       判断计划启动时间是否在允许范围内
+          ↓
+       等待相应的延迟时间
+          ↓
+       串行执行符合条件的任务
+          ↓
+       每项任务结束后更新对应的时间记录
+          ↓
+       anacron 退出
+```
+
+整个流程存在两层判断。
+
+- **`0anacron` 脚本**只检查每日任务的执行日期，避免当天重复启动 `anacron`。
+- **`anacron` 程序**分别检查每日、每周、每月任务的执行日期，决定哪些任务需要执行。
+
+### 常用命令
+
+| 命令 | 作用 |
+|---|---|
+| `anacron -s` | 串行执行到期任务 |
+| `anacron -n` | 忽略延迟时间，立即串行执行到期任务 |
+| `anacron -f` | 忽略时间记录，强制执行任务 |
+| `anacron -u` | 仅更新时间记录，不执行任务 |
+| `anacron -T` | 检查配置文件语法 |
